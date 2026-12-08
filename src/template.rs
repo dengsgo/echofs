@@ -130,7 +130,10 @@ pub fn index_html() -> String {
   </div>
 </div>
 
-<script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
+<script>
+"##,
+      include_str!("qrcode.min.js"),
+      r##"</script>
 <script>
 "##,
         include_str!("template.js"),
