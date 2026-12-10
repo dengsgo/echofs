@@ -1018,6 +1018,38 @@ body {
 }
 .btn-upload:hover { opacity: 0.85; }
 .btn-upload:active { opacity: 0.7; }
+/* "New Folder" — secondary action sitting to the right of Upload: same
+   metrics as .btn-upload but outlined, so the primary (fill) action stays
+   the visually dominant one. */
+.btn-newfolder {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 12px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  border: 1px solid var(--border);
+  background: var(--bg-secondary);
+  color: var(--text);
+  transition: all 0.15s;
+  white-space: nowrap;
+  -webkit-tap-highlight-color: transparent;
+}
+.btn-newfolder:hover { background: var(--hover-bg); border-color: var(--accent); color: var(--accent); }
+.btn-newfolder:active { opacity: 0.7; }
+.btn-newfolder:disabled { opacity: 0.5; cursor: default; }
+.btn-newfolder:disabled:hover { background: var(--bg-secondary); border-color: var(--border); color: var(--text); }
+.nf-plus { font-size: 14px; line-height: 1; }
+/* Phone: two write-action buttons plus three toggles crowd the header and
+   would squeeze the breadcrumbs to nothing, so collapse "New Folder" to its
+   "+" glyph (Upload keeps its label — it's the primary action). */
+@media (max-width: 520px) {
+  .btn-upload { padding: 6px 10px; font-size: 11px; }
+  .btn-newfolder { padding: 6px 9px; }
+  .btn-newfolder .nf-label { display: none; }
+}
 .drop-zone-active {
   outline: 2px dashed var(--accent);
   outline-offset: -4px;
@@ -1137,6 +1169,7 @@ body {
   transition: opacity 0.15s;
 }
 .dialog-btn:hover { opacity: 0.8; }
+.dialog-btn:disabled, .dialog-btn:disabled:hover { opacity: 0.5; cursor: default; }
 .dialog-btn-primary {
   background: var(--accent);
   border-color: var(--accent);
