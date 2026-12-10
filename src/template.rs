@@ -26,6 +26,7 @@ pub fn index_html() -> String {
   </div>
   <div class="header-controls">
     <button class="btn-upload" id="uploadBtn" style="display:none" title="Upload files">&#8593; Upload</button>
+    <button class="btn-newfolder" id="newFolderBtn" style="display:none" title="Create a new folder"><span class="nf-plus">+</span><span class="nf-label">New Folder</span></button>
     <input type="file" id="uploadInput" multiple style="display:none">
     <button class="view-toggle" id="viewToggle" title="Toggle list/grid view"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg></button>
     <div style="position:relative">
@@ -100,6 +101,19 @@ pub fn index_html() -> String {
     <div class="dialog-buttons">
       <button class="dialog-btn" id="renameCancel">Cancel</button>
       <button class="dialog-btn dialog-btn-primary" id="renameSubmit">Rename</button>
+    </div>
+  </div>
+</div>
+
+<!-- New Folder Dialog -->
+<div class="dialog-overlay" id="newFolderDialog">
+  <div class="dialog">
+    <h3>New Folder</h3>
+    <div class="dialog-error" id="newFolderError"></div>
+    <input class="dialog-input" id="newFolderInput" type="text" placeholder="Folder name" autocomplete="off">
+    <div class="dialog-buttons">
+      <button class="dialog-btn" id="newFolderCancel">Cancel</button>
+      <button class="dialog-btn dialog-btn-primary" id="newFolderSubmit">Create</button>
     </div>
   </div>
 </div>
@@ -459,6 +473,35 @@ mod tests {
         assert!(html.contains("UPLOAD_CONCURRENCY"));
         // The worker pattern uses Promise.all over an array of workers.
         assert!(html.contains("Promise.all(workers)"));
+    }
+
+    /// The header's "New Folder" button is pure SPA: it opens a dialog and
+    /// issues a WebDAV MKCOL at the current directory — the same path every
+    /// other web-UI write operation takes (there is no dedicated backend
+    /// endpoint). This pins the wiring: markup, MKCOL verb, and the shared
+    /// WebDAV visibility gate that also controls Upload.
+    #[test]
+    fn new_folder_button_creates_via_mkcol() {
+        let html = index_html();
+        assert!(html.contains("id=\"newFolderBtn\""), "missing header button");
+        assert!(html.contains("id=\"newFolderDialog\""), "missing dialog markup");
+        assert!(html.contains("id=\"newFolderInput\""), "missing name input");
+        assert!(html.contains("method: 'MKCOL'"), "New Folder must create via MKCOL");
+        // Both header write buttons follow the same webdav_enabled flag.
+        assert!(
+            html.contains("['uploadBtn', 'newFolderBtn']"),
+            "New Folder must share Upload's WebDAV visibility gate"
+        );
+        // Escape closes the dialog along with the other modals.
+        assert!(
+            html.contains("document.getElementById('newFolderDialog').classList.remove('active')"),
+            "Escape must dismiss the New Folder dialog"
+        );
+        // Client-side name validation runs before the request.
+        assert!(
+            html.contains("Folder name cannot be empty"),
+            "missing empty-name validation"
+        );
     }
 
     /// Video preview uses the browser's native <video> element — no
