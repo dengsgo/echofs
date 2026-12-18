@@ -381,9 +381,12 @@
     const content = document.getElementById('content');
     let html = '';
 
-    // Show/hide upload button in header
-    var uploadBtn = document.getElementById('uploadBtn');
-    if (uploadBtn) uploadBtn.style.display = webdavEnabled ? '' : 'none';
+    // Show/hide the header's write-action buttons. Both write through WebDAV,
+    // so they follow the same rule (hidden when the server has WebDAV off).
+    ['uploadBtn', 'newFolderBtn'].forEach(function(id) {
+      var btn = document.getElementById(id);
+      if (btn) btn.style.display = webdavEnabled ? '' : 'none';
+    });
 
     if (sorted.length === 0) {
       html += '<div class="empty-state">Empty directory — drag files here to upload</div>';
@@ -1401,6 +1404,96 @@
     }
   }
 
+  // New Folder — header button next to Upload. Like every other write
+  // operation the web UI performs, it goes through WebDAV (MKCOL); there is no
+  // dedicated backend endpoint. Visible only when the server reports WebDAV.
+  (function initNewFolder() {
+    var newFolderBtn = document.getElementById('newFolderBtn');
+    var newFolderDialog = document.getElementById('newFolderDialog');
+    var newFolderInput = document.getElementById('newFolderInput');
+    var newFolderError = document.getElementById('newFolderError');
+    if (!newFolderBtn || !newFolderDialog || !newFolderInput) return;
+
+    // One request at a time: MKCOL is not idempotent, so a double-click on
+    // Create would otherwise be answered with a spurious 409 Conflict.
+    var creating = false;
+
+    function showNewFolderError(msg) {
+      newFolderError.textContent = msg;
+      newFolderError.classList.add('visible');
+    }
+
+    function openNewFolderDialog() {
+      newFolderError.textContent = '';
+      newFolderError.classList.remove('visible');
+      newFolderInput.value = '';
+      newFolderDialog.classList.add('active');
+      newFolderInput.focus();
+    }
+
+    function closeNewFolderDialog() {
+      newFolderDialog.classList.remove('active');
+    }
+
+    async function doCreateFolder() {
+      if (creating) return;
+      var name = newFolderInput.value.trim();
+      if (!name) {
+        showNewFolderError('Folder name cannot be empty');
+        return;
+      }
+      if (name === '.' || name === '..') {
+        showNewFolderError('Invalid folder name');
+        return;
+      }
+      if (name.indexOf('/') !== -1 || name.indexOf('\\') !== -1) {
+        showNewFolderError('Name cannot contain / or \\');
+        return;
+      }
+
+      // Same destination construction as uploads: current dir + encoded name.
+      var dest = currentPath;
+      if (!dest.endsWith('/')) dest += '/';
+      dest += encodeURIComponent(name);
+
+      var submitBtn = document.getElementById('newFolderSubmit');
+      creating = true;
+      if (submitBtn) submitBtn.disabled = true;
+      try {
+        var resp = await webdavFetch(dest, {
+          method: 'MKCOL',
+          headers: buildHeaders()
+        });
+        if (!resp || (resp.status !== 201 && resp.status !== 204)) {
+          var msg = resp && resp.status === 409
+            ? 'A folder named "' + name + '" already exists'
+            : statusMessage(resp);
+          showNewFolderError('Create failed: ' + msg);
+          return;
+        }
+        closeNewFolderDialog();
+        showToast('Created folder "' + name + '"', 'success');
+        scheduleHighlight(name);
+        loadDirectory(currentPath);
+      } catch (e) {
+        showNewFolderError('Create failed: ' + e.message);
+      } finally {
+        creating = false;
+        if (submitBtn) submitBtn.disabled = false;
+      }
+    }
+
+    newFolderBtn.addEventListener('click', openNewFolderDialog);
+    document.getElementById('newFolderCancel').addEventListener('click', closeNewFolderDialog);
+    newFolderDialog.addEventListener('click', function(e) {
+      if (e.target === this) closeNewFolderDialog();
+    });
+    document.getElementById('newFolderSubmit').addEventListener('click', doCreateFolder);
+    newFolderInput.addEventListener('keydown', function(e) {
+      if (e.key === 'Enter') doCreateFolder();
+    });
+  })();
+
   // Upload — button in header (persistent), drag-drop on container (persistent)
   (function initUpload() {
     var uploadBtn = document.getElementById('uploadBtn');
@@ -1523,6 +1616,7 @@
       closeQrModal();
       if (document.getElementById('authDialog').classList.contains('active')) closeAuthDialog();
       document.getElementById('renameDialog').classList.remove('active');
+      document.getElementById('newFolderDialog').classList.remove('active');
       document.getElementById('deleteDialog').classList.remove('active');
       document.getElementById('moveDialog').classList.remove('active');
     }
