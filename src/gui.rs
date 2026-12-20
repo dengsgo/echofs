@@ -294,9 +294,6 @@ struct EchoApp {
     /// the config file (as soon as they are valid, and again after every
     /// successful Start); unchecking deletes the file.
     remember: bool,
-    /// A message about the config file, shown under the Start button. Kept
-    /// untranslated so switching the UI language re-renders it.
-    notice: Option<Notice>,
 
     // --- running state ---
     handle: Option<ServerHandle>,
@@ -316,68 +313,6 @@ enum Status {
     Error(String),
 }
 
-/// Feedback about the configuration file. Stored as a variant rather than a
-/// rendered string so that switching the UI language re-translates it.
-enum Notice {
-    /// The file exists but could not be read or parsed (payload: the error).
-    Unreadable(String),
-    /// The file's values no longer validate, so it was ignored.
-    Invalid,
-    /// A restored WebDAV username came back without its password.
-    PasswordNotSaved,
-    /// Writing the file failed (payload: the error).
-    SaveFailed(String),
-    /// Deleting the file failed (payload: the error).
-    DeleteFailed(String),
-    /// The box is checked but the settings don't validate yet, so nothing was
-    /// written; the file appears on the next successful Start.
-    PendingSave,
-}
-
-impl Notice {
-    fn text(&self, lang: Lang) -> String {
-        match self {
-            Notice::Unreadable(e) => format!(
-                "{}: {}",
-                tr(
-                    lang,
-                    "Ignoring unreadable configuration file",
-                    "配置文件无法读取，已忽略"
-                ),
-                e
-            ),
-            Notice::Invalid => tr(
-                lang,
-                "Ignoring invalid configuration file",
-                "配置文件无效，已忽略",
-            )
-            .to_string(),
-            Notice::PasswordNotSaved => tr(
-                lang,
-                "WebDAV password is not saved — re-enter it before starting",
-                "WebDAV 密码不会保存，启动前请重新填写",
-            )
-            .to_string(),
-            Notice::SaveFailed(e) => format!(
-                "{}: {}",
-                tr(lang, "Failed to save configuration", "保存配置失败"),
-                e
-            ),
-            Notice::DeleteFailed(e) => format!(
-                "{}: {}",
-                tr(lang, "Failed to delete configuration", "删除配置失败"),
-                e
-            ),
-            Notice::PendingSave => tr(
-                lang,
-                "Settings are not valid yet — they will be saved when the server starts",
-                "当前设置尚不合法，将在服务启动时保存",
-            )
-            .to_string(),
-        }
-    }
-}
-
 impl EchoApp {
     /// Build the form from CLI args only. Loading the saved configuration is a
     /// separate step ([`EchoApp::restore_saved_config`]) so this stays pure and
@@ -391,7 +326,6 @@ impl EchoApp {
             form,
             webdav_pass: args.webdav_pass.clone().unwrap_or_default(),
             remember: false,
-            notice: None,
             handle: None,
             local_addr: None,
             log_rx: None,
@@ -405,9 +339,8 @@ impl EchoApp {
     /// Pre-fill the form from the saved configuration file when it exists and
     /// its values still validate. Anything else — no file, an unreadable or
     /// unparsable one, or values that no longer validate — leaves the form as
-    /// it was; an existing-but-unusable file also posts a notice. The file is
-    /// never modified or deleted here, so a hand-edited one stays the user's
-    /// to fix (or to delete by unchecking the box).
+    /// it was. The file is never modified or deleted here, so a hand-edited one
+    /// stays the user's to fix (or to delete by unchecking the box).
     fn restore_saved_config(&mut self, explicit: &ExplicitArgs) {
         let loaded = userconfig::load();
         self.restore_from(loaded, explicit);
@@ -423,11 +356,10 @@ impl EchoApp {
         match loaded {
             Ok(Some(saved)) => self.apply_saved(saved, explicit),
             Ok(None) => {}
-            Err(e) => {
+            Err(_) => {
                 // The file exists but is unusable: show it as checked so that
                 // unchecking deletes it.
                 self.remember = true;
-                self.notice = Some(Notice::Unreadable(e));
             }
         }
     }
@@ -443,20 +375,10 @@ impl EchoApp {
         let mut candidate = self.form.clone();
         saved.apply(&mut candidate, explicit);
         if build_config_from(&candidate, &self.webdav_pass, lang).is_err() {
-            self.notice = Some(Notice::Invalid);
             return;
         }
 
         self.form = candidate;
-        self.notice = self.password_notice();
-    }
-
-    /// The password is deliberately not persisted, so a restored WebDAV
-    /// username comes back with an empty password field. Say so instead of
-    /// letting the server start with empty-password auth unnoticed.
-    fn password_notice(&self) -> Option<Notice> {
-        (!self.form.webdav_user.trim().is_empty() && self.webdav_pass.is_empty())
-            .then_some(Notice::PasswordNotSaved)
     }
 
     fn is_running(&self) -> bool {
@@ -490,26 +412,21 @@ impl EchoApp {
         self.build_config().is_ok()
     }
 
-    /// Write the settings now, or say that the write is deferred.
+    /// Write the settings now; when they don't validate the write is deferred
+    /// to the next successful Start.
     fn save_now(&mut self) {
-        if !self.form_is_valid() {
-            self.notice = Some(Notice::PendingSave);
-            return;
+        if self.form_is_valid() {
+            self.save_config();
         }
-        self.save_config();
     }
 
     /// The state-machine half of [`EchoApp::on_remember_changed`].
     fn after_uncheck(&mut self, removed: Result<(), String>) {
-        match removed {
-            Ok(()) => self.notice = self.password_notice(),
-            Err(e) => {
-                // The file is still there. Put the box back so it keeps
-                // matching reality — otherwise the next launch would silently
-                // restore a config the user believes they removed.
-                self.remember = true;
-                self.notice = Some(Notice::DeleteFailed(e));
-            }
+        // The file is still there. Put the box back so it keeps matching
+        // reality — otherwise the next launch would silently restore a config
+        // the user believes they removed.
+        if removed.is_err() {
+            self.remember = true;
         }
     }
 
@@ -519,16 +436,7 @@ impl EchoApp {
     /// rejected on load.
     fn save_config(&mut self) {
         let saved = SavedConfig::diff(&self.form, &FormValues::defaults());
-        let written = userconfig::save(&saved);
-        self.after_save(written);
-    }
-
-    /// The state-machine half of [`EchoApp::save_config`].
-    fn after_save(&mut self, written: Result<(), String>) {
-        self.notice = match written {
-            Ok(()) => self.password_notice(),
-            Err(e) => Some(Notice::SaveFailed(e)),
-        };
+        let _ = userconfig::save(&saved);
     }
 
     fn start(&mut self) {
@@ -955,13 +863,6 @@ impl eframe::App for EchoApp {
                 ui.colored_label(egui::Color32::from_rgb(231, 76, 60), msg);
             }
 
-            // Config-file feedback (ignored on load, failed save/delete).
-            // Rendered here rather than stored, so a language switch re-translates it.
-            if let Some(notice) = &self.notice {
-                ui.add_space(4.0);
-                ui.colored_label(egui::Color32::from_rgb(211, 84, 0), notice.text(lang));
-            }
-
             // --- Addresses ---
             if running {
                 ui.add_space(10.0);
@@ -1150,7 +1051,6 @@ mod tests {
     fn a_fresh_form_does_not_remember_anything() {
         let app = form_with("8080", false);
         assert!(!app.remember);
-        assert!(app.notice.is_none());
     }
 
     /// The options clap reports as typed for the given command line.
@@ -1181,8 +1081,6 @@ mod tests {
         assert_eq!(app.form.webdav_user, "alice");
         // The file exists, so the box is checked.
         assert!(app.remember);
-        // A restored username without a password is called out.
-        assert!(app.notice.is_some());
     }
 
     #[test]
@@ -1213,7 +1111,6 @@ mod tests {
         );
 
         assert_eq!(app.form.port, "8080");
-        assert!(app.notice.is_some());
         // The file still exists, so unchecking must still be able to delete it.
         assert!(app.remember);
     }
@@ -1231,21 +1128,6 @@ mod tests {
         );
 
         assert_eq!(app.form.root, before);
-        assert!(app.notice.is_some());
-    }
-
-    #[test]
-    fn a_saved_config_without_credentials_leaves_no_notice() {
-        let mut app = form_with("8080", false);
-        app.apply_saved(
-            SavedConfig {
-                port: Some("9000".to_string()),
-                ..Default::default()
-            },
-            &explicit(&[]),
-        );
-
-        assert!(app.notice.is_none());
     }
 
     #[test]
@@ -1260,7 +1142,6 @@ mod tests {
         );
 
         assert!(!app.form.webui_auth);
-        assert!(app.notice.is_some());
     }
 
     // ─── restore ───
@@ -1271,7 +1152,6 @@ mod tests {
         app.restore_from(Ok(None), &explicit(&[]));
 
         assert!(!app.remember);
-        assert!(app.notice.is_none());
         assert_eq!(app.form.port, "8080");
     }
 
@@ -1288,7 +1168,6 @@ mod tests {
 
         assert!(app.remember);
         assert_eq!(app.form.port, "9000");
-        assert!(app.notice.is_none());
     }
 
     #[test]
@@ -1298,7 +1177,6 @@ mod tests {
 
         // The file exists, so unchecking must still be able to delete it.
         assert!(app.remember);
-        assert!(matches!(app.notice, Some(Notice::Unreadable(_))));
         assert_eq!(app.form.port, "8080");
     }
 
@@ -1321,18 +1199,6 @@ mod tests {
         // Nothing is written that would be rejected on the next launch.
         assert!(!app.form_is_valid());
         assert!(app.remember);
-        assert!(matches!(app.notice, Some(Notice::PendingSave)));
-    }
-
-    #[test]
-    fn unchecking_successfully_clears_a_stale_notice() {
-        let mut app = form_with("8080", false);
-        app.remember = false;
-        app.notice = Some(Notice::Invalid);
-        app.after_uncheck(Ok(()));
-
-        assert!(!app.remember);
-        assert!(app.notice.is_none());
     }
 
     #[test]
@@ -1343,45 +1209,5 @@ mod tests {
 
         // The file is still on disk, so the box must keep saying so.
         assert!(app.remember);
-        assert!(matches!(app.notice, Some(Notice::DeleteFailed(_))));
-    }
-
-    #[test]
-    fn a_failed_save_reports_and_keeps_the_box_checked() {
-        let mut app = form_with("8080", false);
-        app.remember = true;
-        app.after_save(Err("read-only home".to_string()));
-
-        assert!(app.remember);
-        assert!(matches!(app.notice, Some(Notice::SaveFailed(_))));
-    }
-
-    #[test]
-    fn a_successful_save_keeps_the_password_notice() {
-        let mut app = form_with("8080", false);
-        app.remember = true;
-        app.form.webdav_user = "alice".to_string();
-        app.after_save(Ok(()));
-
-        assert!(matches!(app.notice, Some(Notice::PasswordNotSaved)));
-    }
-
-    // ─── notices ───
-
-    #[test]
-    fn notices_are_translated_at_render_time() {
-        for notice in [
-            Notice::Unreadable("boom".to_string()),
-            Notice::Invalid,
-            Notice::PasswordNotSaved,
-            Notice::SaveFailed("boom".to_string()),
-            Notice::DeleteFailed("boom".to_string()),
-            Notice::PendingSave,
-        ] {
-            let en = notice.text(Lang::En);
-            let zh = notice.text(Lang::Zh);
-            assert!(!en.is_empty() && !zh.is_empty());
-            assert_ne!(en, zh, "every notice needs both languages");
-        }
     }
 }
