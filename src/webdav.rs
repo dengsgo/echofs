@@ -276,10 +276,17 @@ fn method_not_allowed() -> Response<Body> {
 
 /// Check Basic Auth credentials.
 /// Returns Ok(()) if auth passes (or no auth configured), Err(response) with 401 otherwise.
+///
+/// A configured username is always required to match, including when no
+/// password is configured: an empty password means the client must send an
+/// empty password, *and* the right username. An empty configured username is
+/// rejected outright rather than authenticating a bare `":"`.
 #[allow(clippy::result_large_err)]
 pub fn check_auth(state: &AppState, headers: &HeaderMap) -> Result<(), Response<Body>> {
     let expected_user = match &state.webdav_user {
-        Some(u) => u,
+        Some(u) if !u.is_empty() => u,
+        // Fail closed: an empty username would let any client in with ":".
+        Some(_) => return Err(unauthorized()),
         None => return Ok(()), // no auth configured
     };
     let expected_pass = state.webdav_pass.as_deref().unwrap_or("");
@@ -311,17 +318,18 @@ pub fn check_auth(state: &AppState, headers: &HeaderMap) -> Result<(), Response<
         _ => false,
     };
 
-    if authorized {
-        Ok(())
-    } else {
-        Err(Response::builder()
-            .status(StatusCode::UNAUTHORIZED)
-            .header("WWW-Authenticate", "Basic realm=\"echofs\"")
-            .header("DAV", DAV_HEADER)
-            .header(header::CONTENT_LENGTH, "0")
-            .body(Body::empty())
-            .expect("building 401 response"))
-    }
+    if authorized { Ok(()) } else { Err(unauthorized()) }
+}
+
+/// The 401 challenge sent when credentials are missing or wrong.
+fn unauthorized() -> Response<Body> {
+    Response::builder()
+        .status(StatusCode::UNAUTHORIZED)
+        .header("WWW-Authenticate", "Basic realm=\"echofs\"")
+        .header("DAV", DAV_HEADER)
+        .header(header::CONTENT_LENGTH, "0")
+        .body(Body::empty())
+        .expect("building 401 response")
 }
 
 /// Compare two strings without leaking their contents through timing.
@@ -1484,6 +1492,87 @@ mod tests {
         );
         // And the partial file was never published.
         assert!(!root.join("partial.bin").exists());
+    }
+
+    /// Build an AppState with the given credentials (None = not configured).
+    fn auth_state(user: Option<&str>, pass: Option<&str>) -> AppState {
+        AppState {
+            root: std::path::PathBuf::from("."),
+            show_hidden: false,
+            max_depth: -1,
+            speed_limit: None,
+            webdav: true,
+            webdav_user: user.map(str::to_string),
+            webdav_pass: pass.map(str::to_string),
+            webui_auth: false,
+            cors: false,
+            max_upload: None,
+        }
+    }
+
+    /// A Basic Authorization header for "user:pass".
+    fn basic_header(user: &str, pass: &str) -> HeaderMap {
+        const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let raw = format!("{user}:{pass}").into_bytes();
+        let mut encoded = String::new();
+        for chunk in raw.chunks(3) {
+            let b = [
+                chunk[0],
+                *chunk.get(1).unwrap_or(&0),
+                *chunk.get(2).unwrap_or(&0),
+            ];
+            let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+            encoded.push(TABLE[(n >> 18) as usize & 63] as char);
+            encoded.push(TABLE[(n >> 12) as usize & 63] as char);
+            encoded.push(if chunk.len() > 1 { TABLE[(n >> 6) as usize & 63] as char } else { '=' });
+            encoded.push(if chunk.len() > 2 { TABLE[n as usize & 63] as char } else { '=' });
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Basic {encoded}").parse().expect("valid header"),
+        );
+        headers
+    }
+
+    /// With a username and no password, the username must still match: only
+    /// "user:" is accepted, never another user and never a wrong password.
+    #[test]
+    fn username_without_password_still_requires_the_username() {
+        let state = auth_state(Some("alice"), None);
+
+        assert!(check_auth(&state, &basic_header("alice", "")).is_ok());
+        assert!(check_auth(&state, &basic_header("bob", "")).is_err());
+        assert!(check_auth(&state, &basic_header("alice", "secret")).is_err());
+        assert!(check_auth(&state, &basic_header("", "")).is_err());
+        assert!(check_auth(&state, &HeaderMap::new()).is_err());
+    }
+
+    /// An empty configured username is not a credential: it must not let a
+    /// bare ":" (or anything else) through.
+    #[test]
+    fn empty_configured_username_never_authorizes() {
+        let state = auth_state(Some(""), None);
+        assert!(check_auth(&state, &basic_header("", "")).is_err());
+        assert!(check_auth(&state, &basic_header("alice", "")).is_err());
+        assert!(check_auth(&state, &HeaderMap::new()).is_err());
+
+        let state = auth_state(Some(""), Some("secret"));
+        assert!(check_auth(&state, &basic_header("", "secret")).is_err());
+    }
+
+    #[test]
+    fn no_credentials_configured_means_no_auth() {
+        let state = auth_state(None, None);
+        assert!(check_auth(&state, &HeaderMap::new()).is_ok());
+    }
+
+    #[test]
+    fn both_credentials_must_match() {
+        let state = auth_state(Some("alice"), Some("secret"));
+        assert!(check_auth(&state, &basic_header("alice", "secret")).is_ok());
+        assert!(check_auth(&state, &basic_header("alice", "wrong")).is_err());
+        assert!(check_auth(&state, &basic_header("bob", "secret")).is_err());
     }
 
     #[test]

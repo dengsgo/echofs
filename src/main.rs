@@ -6,6 +6,9 @@
 // The default (no-gui) build keeps the console subsystem and is unaffected.
 #![cfg_attr(all(target_os = "windows", feature = "gui"), windows_subsystem = "windows")]
 
+// Only the headless build parses with the plain `Parser::parse`; the GUI build
+// goes through `Args::parse_with_explicit`.
+#[cfg(not(feature = "gui"))]
 use clap::Parser;
 use echofs::config::ServerConfig;
 use echofs::{cli, logging, netinfo, server};
@@ -13,6 +16,12 @@ use cli::Args;
 use std::net::IpAddr;
 
 fn main() {
+    // The GUI needs to know which options were typed rather than defaulted, so
+    // that an explicit flag beats the saved configuration. The headless build
+    // has no use for that and keeps the plain parse.
+    #[cfg(feature = "gui")]
+    let (args, explicit) = Args::parse_with_explicit();
+    #[cfg(not(feature = "gui"))]
     let args = Args::parse();
 
     if let Err(msg) = args.validate() {
@@ -27,7 +36,7 @@ fn main() {
     {
         let no_args = std::env::args_os().count() <= 1;
         if args.gui || no_args {
-            echofs::gui::launch(args);
+            echofs::gui::launch(args, explicit);
             return;
         }
     }

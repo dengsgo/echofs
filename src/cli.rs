@@ -1,6 +1,36 @@
-use clap::Parser;
+use clap::parser::ValueSource;
+use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser};
+use std::collections::HashSet;
 use std::path::PathBuf;
+
 use crate::throttle;
+
+/// The CLI options the user actually typed, as opposed to the ones clap filled
+/// in from `default_value`.
+///
+/// The GUI needs this to layer the saved configuration: an explicitly typed
+/// option wins over the config file, which in turn wins over the defaults.
+#[derive(Debug, Default, Clone)]
+pub struct ExplicitArgs {
+    ids: HashSet<String>,
+}
+
+impl ExplicitArgs {
+    /// Collect the ids whose value came from the command line.
+    pub fn from_matches(matches: &ArgMatches) -> Self {
+        let ids = matches
+            .ids()
+            .filter(|id| matches.value_source(id.as_str()) == Some(ValueSource::CommandLine))
+            .map(|id| id.as_str().to_string())
+            .collect();
+        ExplicitArgs { ids }
+    }
+
+    /// Whether the option with this clap id (e.g. `"port"`) was given explicitly.
+    pub fn contains(&self, id: &str) -> bool {
+        self.ids.contains(id)
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(name = "echofs", about = "A Rust file server with directory browsing and media preview")]
@@ -82,6 +112,15 @@ pub struct Args {
 }
 
 impl Args {
+    /// Like [`Parser::parse`], but also reports which options were typed on the
+    /// command line instead of being filled in from their defaults.
+    pub fn parse_with_explicit() -> (Self, ExplicitArgs) {
+        let matches = Self::command().get_matches();
+        let args = Self::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+        let explicit = ExplicitArgs::from_matches(&matches);
+        (args, explicit)
+    }
+
     pub fn root_path(&self) -> PathBuf {
         let p = PathBuf::from(&self.root);
         std::fs::canonicalize(&p).unwrap_or_else(|_| {
@@ -117,6 +156,12 @@ impl Args {
 
     /// Validate cross-option dependencies. Returns an error message on failure.
     pub fn validate(&self) -> Result<(), String> {
+        // An empty username is not a credential: the server would accept a
+        // bare ":" from anyone while still advertising auth. Reject it here
+        // rather than starting a listener that can never authenticate.
+        if self.webdav_user.as_deref().is_some_and(|u| u.trim().is_empty()) {
+            return Err("--webdav-user must not be empty".to_string());
+        }
         if self.webui_auth && self.webdav_user.is_none() {
             return Err(
                 "--webui-auth requires --webdav-user to be set (web UI shares WebDAV credentials)"

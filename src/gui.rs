@@ -12,19 +12,20 @@ use std::sync::Arc;
 
 use eframe::egui;
 
-use crate::cli::Args;
+use crate::cli::{Args, ExplicitArgs};
 use crate::config::{ServerConfig, join_host_port};
 use crate::logging::LogTarget;
 use crate::netinfo;
 use crate::server::{self, ServerHandle};
 use crate::throttle;
+use crate::userconfig::{self, FormValues, SavedConfig};
 
 const MAX_LOG_LINES: usize = 1000;
 const LOG_CHANNEL_CAP: usize = 4096;
 
 /// Launch the GUI. Builds a multi-threaded Tokio runtime for server tasks and
 /// runs the egui event loop on the calling (main) thread.
-pub fn launch(args: Args) {
+pub fn launch(args: Args, explicit: ExplicitArgs) {
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(rt) => Arc::new(rt),
         Err(e) => {
@@ -55,7 +56,10 @@ pub fn launch(args: Args) {
         ..Default::default()
     };
 
-    let app = EchoApp::new(args, runtime);
+    let mut app = EchoApp::new(args, runtime);
+    // Pre-fill the form from ~/.echofs.json when it exists and is usable.
+    // Options typed on the command line keep their value.
+    app.restore_saved_config(&explicit);
 
     if let Err(e) = eframe::run_native(
         "EchoFS",
@@ -277,21 +281,22 @@ struct EchoApp {
     /// Currently selected UI language.
     lang: Lang,
 
-    // --- form fields (strings where the input is free-form / numeric) ---
-    root: String,
-    bind: String,
-    port: String,
-    /// Checked = ignore the port field and ask the OS for a free ephemeral
-    /// port (binds port 0; the assigned port is read back from `local_addr`).
-    random_port: bool,
-    show_hidden: bool,
-    max_depth: String,
-    speed_limit: String,
-    webdav: bool,
-    webdav_user: String,
+    // --- form fields ---
+    /// Everything the configuration file persists, in the shape the widgets
+    /// bind to. Kept as one struct so the field list lives in exactly one
+    /// place (see `userconfig::persisted_fields!`).
+    form: FormValues,
+    /// WebDAV password — deliberately never persisted, so it is not part of
+    /// [`FormValues`].
     webdav_pass: String,
-    webui_auth: bool,
-    open_browser: bool,
+
+    /// "Remember configuration" checkbox. Checked = the settings are written to
+    /// the config file (as soon as they are valid, and again after every
+    /// successful Start); unchecking deletes the file.
+    remember: bool,
+    /// A message about the config file, shown under the Start button. Kept
+    /// untranslated so switching the UI language re-renders it.
+    notice: Option<Notice>,
 
     // --- running state ---
     handle: Option<ServerHandle>,
@@ -311,36 +316,82 @@ enum Status {
     Error(String),
 }
 
-impl EchoApp {
-    fn new(args: Args, rt: Arc<tokio::runtime::Runtime>) -> Self {
-        // Pre-fill the form from CLI args. Resolve root for display but fall
-        // back to the raw string if it doesn't canonicalize yet.
-        let root = std::fs::canonicalize(&args.root)
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| args.root.clone());
+/// Feedback about the configuration file. Stored as a variant rather than a
+/// rendered string so that switching the UI language re-translates it.
+enum Notice {
+    /// The file exists but could not be read or parsed (payload: the error).
+    Unreadable(String),
+    /// The file's values no longer validate, so it was ignored.
+    Invalid,
+    /// A restored WebDAV username came back without its password.
+    PasswordNotSaved,
+    /// Writing the file failed (payload: the error).
+    SaveFailed(String),
+    /// Deleting the file failed (payload: the error).
+    DeleteFailed(String),
+    /// The box is checked but the settings don't validate yet, so nothing was
+    /// written; the file appears on the next successful Start.
+    PendingSave,
+}
 
-        let max_depth = if args.max_depth < 0 {
-            String::new() // empty = unlimited
-        } else {
-            args.max_depth.to_string()
-        };
+impl Notice {
+    fn text(&self, lang: Lang) -> String {
+        match self {
+            Notice::Unreadable(e) => format!(
+                "{}: {}",
+                tr(
+                    lang,
+                    "Ignoring unreadable configuration file",
+                    "配置文件无法读取，已忽略"
+                ),
+                e
+            ),
+            Notice::Invalid => tr(
+                lang,
+                "Ignoring invalid configuration file",
+                "配置文件无效，已忽略",
+            )
+            .to_string(),
+            Notice::PasswordNotSaved => tr(
+                lang,
+                "WebDAV password is not saved — re-enter it before starting",
+                "WebDAV 密码不会保存，启动前请重新填写",
+            )
+            .to_string(),
+            Notice::SaveFailed(e) => format!(
+                "{}: {}",
+                tr(lang, "Failed to save configuration", "保存配置失败"),
+                e
+            ),
+            Notice::DeleteFailed(e) => format!(
+                "{}: {}",
+                tr(lang, "Failed to delete configuration", "删除配置失败"),
+                e
+            ),
+            Notice::PendingSave => tr(
+                lang,
+                "Settings are not valid yet — they will be saved when the server starts",
+                "当前设置尚不合法，将在服务启动时保存",
+            )
+            .to_string(),
+        }
+    }
+}
+
+impl EchoApp {
+    /// Build the form from CLI args only. Loading the saved configuration is a
+    /// separate step ([`EchoApp::restore_saved_config`]) so this stays pure and
+    /// usable from tests without touching the user's home directory.
+    fn new(args: Args, rt: Arc<tokio::runtime::Runtime>) -> Self {
+        let form = FormValues::from_args(&args);
 
         EchoApp {
             rt,
             lang: Lang::detect(),
-            root,
-            bind: args.bind.clone(),
-            port: args.port.to_string(),
-            // `--port 0` means OS-assigned, so reflect that in the checkbox.
-            random_port: args.port == 0,
-            show_hidden: args.show_hidden,
-            max_depth,
-            speed_limit: args.speed_limit.clone().unwrap_or_default(),
-            webdav: !args.no_webdav,
-            webdav_user: args.webdav_user.clone().unwrap_or_default(),
+            form,
             webdav_pass: args.webdav_pass.clone().unwrap_or_default(),
-            webui_auth: args.webui_auth,
-            open_browser: args.open,
+            remember: false,
+            notice: None,
             handle: None,
             local_addr: None,
             log_rx: None,
@@ -351,101 +402,133 @@ impl EchoApp {
         }
     }
 
+    /// Pre-fill the form from the saved configuration file when it exists and
+    /// its values still validate. Anything else — no file, an unreadable or
+    /// unparsable one, or values that no longer validate — leaves the form as
+    /// it was; an existing-but-unusable file also posts a notice. The file is
+    /// never modified or deleted here, so a hand-edited one stays the user's
+    /// to fix (or to delete by unchecking the box).
+    fn restore_saved_config(&mut self, explicit: &ExplicitArgs) {
+        let loaded = userconfig::load();
+        self.restore_from(loaded, explicit);
+    }
+
+    /// The state-machine half of [`EchoApp::restore_saved_config`], with the file
+    /// read factored out so it can be exercised without a real home directory.
+    fn restore_from(
+        &mut self,
+        loaded: Result<Option<SavedConfig>, String>,
+        explicit: &ExplicitArgs,
+    ) {
+        match loaded {
+            Ok(Some(saved)) => self.apply_saved(saved, explicit),
+            Ok(None) => {}
+            Err(e) => {
+                // The file exists but is unusable: show it as checked so that
+                // unchecking deletes it.
+                self.remember = true;
+                self.notice = Some(Notice::Unreadable(e));
+            }
+        }
+    }
+
+    /// Overlay a loaded configuration onto the form, keeping it only when the
+    /// resulting values still validate. Options typed on the command line are
+    /// left as they are. Either way the checkbox ends up checked, because the
+    /// file exists.
+    fn apply_saved(&mut self, saved: SavedConfig, explicit: &ExplicitArgs) {
+        let lang = self.lang;
+        self.remember = true;
+
+        let mut candidate = self.form.clone();
+        saved.apply(&mut candidate, explicit);
+        if build_config_from(&candidate, &self.webdav_pass, lang).is_err() {
+            self.notice = Some(Notice::Invalid);
+            return;
+        }
+
+        self.form = candidate;
+        self.notice = self.password_notice();
+    }
+
+    /// The password is deliberately not persisted, so a restored WebDAV
+    /// username comes back with an empty password field. Say so instead of
+    /// letting the server start with empty-password auth unnoticed.
+    fn password_notice(&self) -> Option<Notice> {
+        (!self.form.webdav_user.trim().is_empty() && self.webdav_pass.is_empty())
+            .then_some(Notice::PasswordNotSaved)
+    }
+
     fn is_running(&self) -> bool {
         self.handle.is_some()
     }
 
     /// Validate the form into a [`ServerConfig`], or return an error message.
     fn build_config(&self) -> Result<ServerConfig, String> {
-        let lang = self.lang;
-        let root_path = std::fs::canonicalize(&self.root).map_err(|_| {
-            format!(
-                "{}: {}",
-                tr(lang, "Root directory does not exist", "根目录不存在"),
-                self.root
-            )
-        })?;
-        if !root_path.is_dir() {
-            return Err(format!(
-                "{}: {}",
-                tr(lang, "Root is not a directory", "根路径不是目录"),
-                self.root
-            ));
+        build_config_from(&self.form, &self.webdav_pass, self.lang)
+    }
+
+    /// React to the "Remember configuration" checkbox being toggled.
+    ///
+    /// Checking it writes the current settings right away when they validate;
+    /// when they don't (a port that isn't a number yet, a root that no longer
+    /// exists), the write is deferred to the next successful Start so the file
+    /// never holds values that would be rejected on load. Unchecking deletes
+    /// the file right away.
+    fn on_remember_changed(&mut self) {
+        if self.remember {
+            self.save_now();
+        } else {
+            let removed = userconfig::remove();
+            self.after_uncheck(removed);
         }
+    }
 
-        let bind = self.bind.trim().to_string();
-        if bind.is_empty() {
-            return Err(tr(lang, "Bind address must not be empty", "绑定地址不能为空").to_string());
+    /// Whether the form could be written as-is: the file must never hold
+    /// values that would fail validation on the next launch.
+    fn form_is_valid(&self) -> bool {
+        self.build_config().is_ok()
+    }
+
+    /// Write the settings now, or say that the write is deferred.
+    fn save_now(&mut self) {
+        if !self.form_is_valid() {
+            self.notice = Some(Notice::PendingSave);
+            return;
         }
+        self.save_config();
+    }
 
-        let port: u16 = if self.random_port {
-            // 0 asks the OS for a free ephemeral port when the listener binds;
-            // the assigned port travels back via `ServerHandle::local_addr`.
-            0
-        } else {
-            self.port
-                .trim()
-                .parse()
-                .map_err(|_| format!("{}: {}", tr(lang, "Invalid port", "端口无效"), self.port))?
-        };
-
-        let max_depth: i32 = if self.max_depth.trim().is_empty() {
-            -1
-        } else {
-            self.max_depth
-                .trim()
-                .parse()
-                .map_err(|_| format!("{}: {}", tr(lang, "Invalid max depth", "最大深度无效"), self.max_depth))?
-        };
-
-        let speed_limit = if self.speed_limit.trim().is_empty() {
-            None
-        } else {
-            Some(throttle::parse_speed(self.speed_limit.trim()).ok_or_else(|| {
-                format!(
-                    "{}: {} ({})",
-                    tr(lang, "Invalid speed limit", "限速无效"),
-                    self.speed_limit,
-                    tr(lang, "examples: 500k, 1m, 10m", "示例：500k、1m、10m")
-                )
-            })?)
-        };
-
-        let webdav_user = if self.webdav_user.trim().is_empty() {
-            None
-        } else {
-            Some(self.webdav_user.trim().to_string())
-        };
-        let webdav_pass = if self.webdav_pass.is_empty() {
-            None
-        } else {
-            Some(self.webdav_pass.clone())
-        };
-
-        if self.webui_auth && webdav_user.is_none() {
-            return Err(format!(
-                "{}: --webui-auth requires --webdav-user",
-                tr(lang, "Configuration error", "配置错误")
-            ));
+    /// The state-machine half of [`EchoApp::on_remember_changed`].
+    fn after_uncheck(&mut self, removed: Result<(), String>) {
+        match removed {
+            Ok(()) => self.notice = self.password_notice(),
+            Err(e) => {
+                // The file is still there. Put the box back so it keeps
+                // matching reality — otherwise the next launch would silently
+                // restore a config the user believes they removed.
+                self.remember = true;
+                self.notice = Some(Notice::DeleteFailed(e));
+            }
         }
+    }
 
-        Ok(ServerConfig {
-            root: root_path,
-            bind,
-            port,
-            show_hidden: self.show_hidden,
-            max_depth,
-            speed_limit,
-            webdav: self.webdav,
-            webdav_user,
-            webdav_pass,
-            webui_auth: self.webui_auth,
-            // The GUI drives the bundled same-origin browser UI, which never
-            // needs CORS — and enabling it would let any web page script
-            // uploads/deletes at the server. Kept off here on purpose.
-            cors: false,
-            max_upload: None,
-        })
+    /// Write the non-default form values to the configuration file. Reached
+    /// only with a form that validates (from a successful Start, or from
+    /// ticking the box), so the file can never hold values that would be
+    /// rejected on load.
+    fn save_config(&mut self) {
+        let saved = SavedConfig::diff(&self.form, &FormValues::defaults());
+        let written = userconfig::save(&saved);
+        self.after_save(written);
+    }
+
+    /// The state-machine half of [`EchoApp::save_config`].
+    fn after_save(&mut self, written: Result<(), String>) {
+        self.notice = match written {
+            Ok(()) => self.password_notice(),
+            Err(e) => Some(Notice::SaveFailed(e)),
+        };
     }
 
     fn start(&mut self) {
@@ -469,7 +552,11 @@ impl EchoApp {
                 self.log_rx = Some(rx);
                 self.logs.clear();
                 self.status = Status::Running;
-                if self.open_browser {
+                // Persist only a configuration that actually came up.
+                if self.remember {
+                    self.save_config();
+                }
+                if self.form.open_browser {
                     // Build the URL from the *actual* bound port: with a
                     // random port the OS assigns one only once the listener
                     // has bound, so `config.port` may be a meaningless 0.
@@ -526,7 +613,7 @@ impl EchoApp {
         };
         let port = addr.port();
         let mut out = Vec::new();
-        if self.bind == "0.0.0.0" || self.bind == "::" {
+        if self.form.bind == "0.0.0.0" || self.form.bind == "::" {
             out.push(format!("http://127.0.0.1:{}", port));
             for ip in netinfo::local_ips() {
                 match ip {
@@ -537,10 +624,105 @@ impl EchoApp {
         } else {
             // Bracket IPv6 literals (`fe80::1` -> `http://[fe80::1]:8080`);
             // the plain format would render an unusable URL.
-            out.push(format!("http://{}", join_host_port(&self.bind, port)));
+            out.push(format!("http://{}", join_host_port(&self.form.bind, port)));
         }
         out
     }
+}
+
+/// Validate form values into a [`ServerConfig`], or return a localized error message.
+///
+/// Free-standing (rather than a method) so a saved configuration can be
+/// validated before it is applied to the form.
+fn build_config_from(form: &FormValues, webdav_pass: &str, lang: Lang) -> Result<ServerConfig, String> {
+    let root_path = std::fs::canonicalize(&form.root).map_err(|_| {
+        format!(
+            "{}: {}",
+            tr(lang, "Root directory does not exist", "根目录不存在"),
+            form.root
+        )
+    })?;
+    if !root_path.is_dir() {
+        return Err(format!(
+            "{}: {}",
+            tr(lang, "Root is not a directory", "根路径不是目录"),
+            form.root
+        ));
+    }
+
+    let bind = form.bind.trim().to_string();
+    if bind.is_empty() {
+        return Err(tr(lang, "Bind address must not be empty", "绑定地址不能为空").to_string());
+    }
+
+    let port: u16 = if form.random_port {
+        // 0 asks the OS for a free ephemeral port when the listener binds;
+        // the assigned port travels back via `ServerHandle::local_addr`.
+        0
+    } else {
+        form.port
+            .trim()
+            .parse()
+            .map_err(|_| format!("{}: {}", tr(lang, "Invalid port", "端口无效"), form.port))?
+    };
+
+    let max_depth: i32 = if form.max_depth.trim().is_empty() {
+        -1
+    } else {
+        form.max_depth
+            .trim()
+            .parse()
+            .map_err(|_| format!("{}: {}", tr(lang, "Invalid max depth", "最大深度无效"), form.max_depth))?
+    };
+
+    let speed_limit = if form.speed_limit.trim().is_empty() {
+        None
+    } else {
+        Some(throttle::parse_speed(form.speed_limit.trim()).ok_or_else(|| {
+            format!(
+                "{}: {} ({})",
+                tr(lang, "Invalid speed limit", "限速无效"),
+                form.speed_limit,
+                tr(lang, "examples: 500k, 1m, 10m", "示例：500k、1m、10m")
+            )
+        })?)
+    };
+
+    let webdav_user = if form.webdav_user.trim().is_empty() {
+        None
+    } else {
+        Some(form.webdav_user.trim().to_string())
+    };
+    let webdav_pass = if webdav_pass.is_empty() {
+        None
+    } else {
+        Some(webdav_pass.to_string())
+    };
+
+    if form.webui_auth && webdav_user.is_none() {
+        return Err(format!(
+            "{}: --webui-auth requires --webdav-user",
+            tr(lang, "Configuration error", "配置错误")
+        ));
+    }
+
+    Ok(ServerConfig {
+        root: root_path,
+        bind,
+        port,
+        show_hidden: form.show_hidden,
+        max_depth,
+        speed_limit,
+        webdav: form.webdav,
+        webdav_user,
+        webdav_pass,
+        webui_auth: form.webui_auth,
+        // The GUI drives the bundled same-origin browser UI, which never
+        // needs CORS — and enabling it would let any web page script
+        // uploads/deletes at the server. Kept off here on purpose.
+        cors: false,
+        max_upload: None,
+    })
 }
 
 impl eframe::App for EchoApp {
@@ -580,6 +762,28 @@ impl eframe::App for EchoApp {
                         "https://www.yoytang.com/about.me.html",
                         color,
                     );
+
+                    // "Remember configuration" — bottom right. Always
+                    // enabled: it only writes/deletes the config file and
+                    // never touches the running server.
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let response = ui
+                            .checkbox(
+                                &mut self.remember,
+                                egui::RichText::new(tr(lang, "Remember configuration", "记住我的选择"))
+                                    .size(12.0),
+                            )
+                            .on_hover_text(tr(
+                                lang,
+                                "Save these settings to ~/.echofs.json now, and again after every \
+                                 start; uncheck to delete the file. The WebDAV password is never saved.",
+                                "立即把这些设置保存到 ~/.echofs.json，并在每次启动后更新；\
+                                 取消勾选即删除该文件。WebDAV 密码不会被保存。",
+                            ));
+                        if response.changed() {
+                            self.on_remember_changed();
+                        }
+                    });
                 });
             });
 
@@ -630,22 +834,26 @@ impl eframe::App for EchoApp {
                     .show(ui, |ui| {
                         ui.label(tr(lang, "Root directory", "根目录"));
                         ui.horizontal(|ui| {
-                            ui.add(egui::TextEdit::singleline(&mut self.root).desired_width(280.0));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.form.root).desired_width(280.0),
+                            );
                             if ui.button(tr(lang, "Browse…", "浏览…")).clicked()
                                 && let Some(dir) = rfd::FileDialog::new().pick_folder()
                             {
-                                self.root = dir.display().to_string();
+                                self.form.root = dir.display().to_string();
                             }
                         });
                         ui.end_row();
 
                         ui.label(tr(lang, "Bind address", "绑定地址"));
-                        ui.add(egui::TextEdit::singleline(&mut self.bind).desired_width(160.0));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.form.bind).desired_width(160.0),
+                        );
                         ui.end_row();
 
                         ui.label(tr(lang, "Port", "端口"));
                         ui.horizontal(|ui| {
-                            ui.checkbox(&mut self.random_port, tr(lang, "Random", "随机"))
+                            ui.checkbox(&mut self.form.random_port, tr(lang, "Random", "随机"))
                                 .on_hover_text(tr(
                                     lang,
                                     "Listen on a free port chosen by the OS",
@@ -653,9 +861,10 @@ impl eframe::App for EchoApp {
                                 ));
                             // Grayed out while random is on; keeps its value so
                             // unchecking restores the manual port unchanged.
-                            ui.add_enabled_ui(!self.random_port, |ui| {
+                            ui.add_enabled_ui(!self.form.random_port, |ui| {
                                 ui.add(
-                                    egui::TextEdit::singleline(&mut self.port).desired_width(100.0),
+                                    egui::TextEdit::singleline(&mut self.form.port)
+                                        .desired_width(100.0),
                                 );
                             });
                         });
@@ -663,25 +872,37 @@ impl eframe::App for EchoApp {
 
                         ui.label(tr(lang, "Max depth", "最大深度"));
                         ui.horizontal(|ui| {
-                            ui.add(egui::TextEdit::singleline(&mut self.max_depth).desired_width(100.0));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.form.max_depth)
+                                    .desired_width(100.0),
+                            );
                             ui.label(egui::RichText::new(tr(lang, "(empty = unlimited)", "（留空 = 不限制）")).weak());
                         });
                         ui.end_row();
 
                         ui.label(tr(lang, "Speed limit", "限速"));
                         ui.horizontal(|ui| {
-                            ui.add(egui::TextEdit::singleline(&mut self.speed_limit).desired_width(100.0));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.form.speed_limit)
+                                    .desired_width(100.0),
+                            );
                             ui.label(egui::RichText::new(tr(lang, "e.g. 500k, 1m, 10m", "如 500k、1m、10m")).weak());
                         });
                         ui.end_row();
 
                         ui.label(tr(lang, "Options", "选项"));
                         ui.vertical(|ui| {
-                            ui.checkbox(&mut self.show_hidden, tr(lang, "Show hidden files", "显示隐藏文件"));
-                            ui.checkbox(&mut self.webdav, tr(lang, "Enable WebDAV", "启用 WebDAV"));
-                            ui.add_enabled_ui(self.webdav, |ui| {
+                            ui.checkbox(
+                                &mut self.form.show_hidden,
+                                tr(lang, "Show hidden files", "显示隐藏文件"),
+                            );
+                            ui.checkbox(
+                                &mut self.form.webdav,
+                                tr(lang, "Enable WebDAV", "启用 WebDAV"),
+                            );
+                            ui.add_enabled_ui(self.form.webdav, |ui| {
                                 ui.checkbox(
-                                    &mut self.webui_auth,
+                                    &mut self.form.webui_auth,
                                     tr(
                                         lang,
                                         "Share WebDAV auth with web UI (browser access requires login)",
@@ -689,15 +910,18 @@ impl eframe::App for EchoApp {
                                     ),
                                 );
                             });
-                            ui.checkbox(&mut self.open_browser, tr(lang, "Open browser on start", "启动时打开浏览器"));
+                            ui.checkbox(
+                                &mut self.form.open_browser,
+                                tr(lang, "Open browser on start", "启动时打开浏览器"),
+                            );
                         });
                         ui.end_row();
 
                         ui.label(tr(lang, "WebDAV auth", "WebDAV 认证"));
-                        ui.add_enabled_ui(self.webdav, |ui| {
+                        ui.add_enabled_ui(self.form.webdav, |ui| {
                             ui.horizontal(|ui| {
                                 ui.add(
-                                    egui::TextEdit::singleline(&mut self.webdav_user)
+                                    egui::TextEdit::singleline(&mut self.form.webdav_user)
                                         .hint_text(tr(lang, "user", "用户名"))
                                         .desired_width(120.0),
                                 );
@@ -729,6 +953,13 @@ impl eframe::App for EchoApp {
             if let Status::Error(msg) = &self.status {
                 ui.add_space(4.0);
                 ui.colored_label(egui::Color32::from_rgb(231, 76, 60), msg);
+            }
+
+            // Config-file feedback (ignored on load, failed save/delete).
+            // Rendered here rather than stored, so a language switch re-translates it.
+            if let Some(notice) = &self.notice {
+                ui.add_space(4.0);
+                ui.colored_label(egui::Color32::from_rgb(211, 84, 0), notice.text(lang));
             }
 
             // --- Addresses ---
@@ -894,10 +1125,10 @@ mod tests {
         use clap::Parser as _;
         let rt = Arc::new(tokio::runtime::Runtime::new().expect("test runtime"));
         let mut app = EchoApp::new(Args::parse_from(["echofs"]), rt);
-        app.root = ".".to_string();
-        app.bind = "127.0.0.1".to_string();
-        app.port = port.to_string();
-        app.random_port = random_port;
+        app.form.root = ".".to_string();
+        app.form.bind = "127.0.0.1".to_string();
+        app.form.port = port.to_string();
+        app.form.random_port = random_port;
         app
     }
 
@@ -913,5 +1144,244 @@ mod tests {
 
         let app = form_with("not a number", false);
         assert!(app.build_config().is_err());
+    }
+
+    #[test]
+    fn a_fresh_form_does_not_remember_anything() {
+        let app = form_with("8080", false);
+        assert!(!app.remember);
+        assert!(app.notice.is_none());
+    }
+
+    /// The options clap reports as typed for the given command line.
+    fn explicit(extra: &[&str]) -> ExplicitArgs {
+        use clap::CommandFactory as _;
+
+        let mut argv = vec!["echofs"];
+        argv.extend_from_slice(extra);
+        let matches = Args::command().get_matches_from(argv);
+        ExplicitArgs::from_matches(&matches)
+    }
+
+    #[test]
+    fn applying_a_valid_saved_config_prefills_the_form() {
+        let mut app = form_with("8080", false);
+        app.apply_saved(
+            SavedConfig {
+                port: Some("9000".to_string()),
+                show_hidden: Some(true),
+                webdav_user: Some("alice".to_string()),
+                ..Default::default()
+            },
+            &explicit(&[]),
+        );
+
+        assert_eq!(app.form.port, "9000");
+        assert!(app.form.show_hidden);
+        assert_eq!(app.form.webdav_user, "alice");
+        // The file exists, so the box is checked.
+        assert!(app.remember);
+        // A restored username without a password is called out.
+        assert!(app.notice.is_some());
+    }
+
+    #[test]
+    fn an_explicit_option_beats_the_saved_config() {
+        let mut app = form_with("7000", false);
+        app.apply_saved(
+            SavedConfig {
+                port: Some("9000".to_string()),
+                show_hidden: Some(true),
+                ..Default::default()
+            },
+            &explicit(&["--port", "7000"]),
+        );
+
+        assert_eq!(app.form.port, "7000");
+        assert!(app.form.show_hidden);
+    }
+
+    #[test]
+    fn applying_an_invalid_saved_config_leaves_the_form_untouched() {
+        let mut app = form_with("8080", false);
+        app.apply_saved(
+            SavedConfig {
+                port: Some("not a number".to_string()),
+                ..Default::default()
+            },
+            &explicit(&[]),
+        );
+
+        assert_eq!(app.form.port, "8080");
+        assert!(app.notice.is_some());
+        // The file still exists, so unchecking must still be able to delete it.
+        assert!(app.remember);
+    }
+
+    #[test]
+    fn applying_a_saved_config_with_a_missing_root_is_ignored() {
+        let mut app = form_with("8080", false);
+        let before = app.form.root.clone();
+        app.apply_saved(
+            SavedConfig {
+                root: Some("definitely/not/a/directory".to_string()),
+                ..Default::default()
+            },
+            &explicit(&[]),
+        );
+
+        assert_eq!(app.form.root, before);
+        assert!(app.notice.is_some());
+    }
+
+    #[test]
+    fn a_saved_config_without_credentials_leaves_no_notice() {
+        let mut app = form_with("8080", false);
+        app.apply_saved(
+            SavedConfig {
+                port: Some("9000".to_string()),
+                ..Default::default()
+            },
+            &explicit(&[]),
+        );
+
+        assert!(app.notice.is_none());
+    }
+
+    #[test]
+    fn webui_auth_without_a_user_in_a_saved_config_is_ignored() {
+        let mut app = form_with("8080", false);
+        app.apply_saved(
+            SavedConfig {
+                webui_auth: Some(true),
+                ..Default::default()
+            },
+            &explicit(&[]),
+        );
+
+        assert!(!app.form.webui_auth);
+        assert!(app.notice.is_some());
+    }
+
+    // ─── restore ───
+
+    #[test]
+    fn restoring_without_a_file_changes_nothing() {
+        let mut app = form_with("8080", false);
+        app.restore_from(Ok(None), &explicit(&[]));
+
+        assert!(!app.remember);
+        assert!(app.notice.is_none());
+        assert_eq!(app.form.port, "8080");
+    }
+
+    #[test]
+    fn restoring_a_valid_file_prefills_and_checks_the_box() {
+        let mut app = form_with("8080", false);
+        app.restore_from(
+            Ok(Some(SavedConfig {
+                port: Some("9000".to_string()),
+                ..Default::default()
+            })),
+            &explicit(&[]),
+        );
+
+        assert!(app.remember);
+        assert_eq!(app.form.port, "9000");
+        assert!(app.notice.is_none());
+    }
+
+    #[test]
+    fn restoring_an_unreadable_file_keeps_the_box_checked() {
+        let mut app = form_with("8080", false);
+        app.restore_from(Err("boom".to_string()), &explicit(&[]));
+
+        // The file exists, so unchecking must still be able to delete it.
+        assert!(app.remember);
+        assert!(matches!(app.notice, Some(Notice::Unreadable(_))));
+        assert_eq!(app.form.port, "8080");
+    }
+
+    // ─── checkbox state machine ───
+
+    #[test]
+    fn ticking_the_box_writes_when_the_settings_are_valid() {
+        let app = form_with("8080", false);
+        // The write path is taken; the file itself is covered by the
+        // userconfig tests, so only the decision is asserted here.
+        assert!(app.form_is_valid());
+    }
+
+    #[test]
+    fn ticking_the_box_defers_the_write_when_the_settings_are_invalid() {
+        let mut app = form_with("not a number", false);
+        app.remember = true;
+        app.on_remember_changed();
+
+        // Nothing is written that would be rejected on the next launch.
+        assert!(!app.form_is_valid());
+        assert!(app.remember);
+        assert!(matches!(app.notice, Some(Notice::PendingSave)));
+    }
+
+    #[test]
+    fn unchecking_successfully_clears_a_stale_notice() {
+        let mut app = form_with("8080", false);
+        app.remember = false;
+        app.notice = Some(Notice::Invalid);
+        app.after_uncheck(Ok(()));
+
+        assert!(!app.remember);
+        assert!(app.notice.is_none());
+    }
+
+    #[test]
+    fn a_failed_delete_rolls_the_checkbox_back() {
+        let mut app = form_with("8080", false);
+        app.remember = false;
+        app.after_uncheck(Err("permission denied".to_string()));
+
+        // The file is still on disk, so the box must keep saying so.
+        assert!(app.remember);
+        assert!(matches!(app.notice, Some(Notice::DeleteFailed(_))));
+    }
+
+    #[test]
+    fn a_failed_save_reports_and_keeps_the_box_checked() {
+        let mut app = form_with("8080", false);
+        app.remember = true;
+        app.after_save(Err("read-only home".to_string()));
+
+        assert!(app.remember);
+        assert!(matches!(app.notice, Some(Notice::SaveFailed(_))));
+    }
+
+    #[test]
+    fn a_successful_save_keeps_the_password_notice() {
+        let mut app = form_with("8080", false);
+        app.remember = true;
+        app.form.webdav_user = "alice".to_string();
+        app.after_save(Ok(()));
+
+        assert!(matches!(app.notice, Some(Notice::PasswordNotSaved)));
+    }
+
+    // ─── notices ───
+
+    #[test]
+    fn notices_are_translated_at_render_time() {
+        for notice in [
+            Notice::Unreadable("boom".to_string()),
+            Notice::Invalid,
+            Notice::PasswordNotSaved,
+            Notice::SaveFailed("boom".to_string()),
+            Notice::DeleteFailed("boom".to_string()),
+            Notice::PendingSave,
+        ] {
+            let en = notice.text(Lang::En);
+            let zh = notice.text(Lang::Zh);
+            assert!(!en.is_empty() && !zh.is_empty());
+            assert_ne!(en, zh, "every notice needs both languages");
+        }
     }
 }
