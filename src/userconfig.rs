@@ -2,16 +2,14 @@
 //!
 //! Only the desktop GUI reads or writes this file — the headless CLI path is
 //! deliberately unaffected, so scripts and explicit flags keep behaving
-//! exactly as before. The file records **only** the values that differ from
-//! the defaults (an absent key means "use the default"), and never the WebDAV
-//! password. The one exception is the served folder: it is always written as a
-//! complete path, so a remembered configuration points at the same folder no
-//! matter where the app is started from next time.
+//! exactly as before. New files contain a complete snapshot of the form's raw
+//! values, so loading restores exactly what the user last entered. Files written
+//! by older versions, which omitted fields that matched the defaults, remain
+//! readable: absent keys leave the corresponding form value untouched. The
+//! WebDAV password is never stored.
 //!
-//! A file that cannot be read, fails to parse, or whose values don't validate
-//! is left on disk untouched and ignored: the GUI falls back to its normal
-//! startup, so a stale or hand-edited file can never keep the app from
-//! launching.
+//! Semantic validation belongs to server startup, not persistence. A file that
+//! cannot be read or parsed is left on disk untouched and reported by the GUI.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -23,16 +21,20 @@ use crate::cli::{Args, ExplicitArgs};
 /// File name inside the user's home directory.
 const FILE_NAME: &str = ".echofs.json";
 
+/// Current on-disk format. Version 0 is the unversioned, sparse format written
+/// by earlier builds; loading it remains supported through `serde(default)`.
+const CONFIG_VERSION: u32 = 1;
+
 /// Declares the persisted fields **once** and derives everything that has to
-/// agree on that list: the form struct, the on-disk struct, the diff against
-/// the defaults, and the overlay back onto a form. Adding a field here is all
-/// it takes — forgetting one is no longer possible.
+/// agree on that list: the form struct, the on-disk struct, the full snapshot,
+/// and the overlay back onto a form. Adding a field here is all it takes —
+/// forgetting one is no longer possible.
 ///
-/// Each entry reads `field: Type => "clap-id", diff_fn;`. The clap id is the
-/// option an explicit command-line value would come from, so [`SavedConfig::apply`]
-/// can leave such a field alone.
+/// Each entry reads `field: Type => "clap-id";`. The clap id is the option an
+/// explicit command-line value would come from, so [`SavedConfig::apply`] can
+/// leave such a field alone.
 macro_rules! persisted_fields {
-    ($( $field:ident : $ty:ty => $arg:literal, $diff:ident; )*) => {
+    ($( $field:ident : $ty:ty => $arg:literal; )*) => {
         /// The persisted subset of the GUI form, in the exact shape the widgets
         /// use (strings stay strings so a saved value round-trips into the same
         /// field). The WebDAV password is intentionally absent — see the module
@@ -42,14 +44,14 @@ macro_rules! persisted_fields {
             $( pub $field: $ty, )*
         }
 
-        /// The on-disk shape: every field is optional and omitted when it
-        /// matches the default, so the file only ever records what the user
-        /// changed — except the served folder, which is always written as a
-        /// complete path. Unknown keys are ignored on load, which keeps a file
-        /// written by a newer build usable.
+        /// The on-disk shape. New saves populate every field. `Option` and
+        /// `serde(default)` retain compatibility with older sparse files;
+        /// unknown keys are ignored so a file written by a newer build remains
+        /// usable.
         #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
         #[serde(default)]
         pub struct SavedConfig {
+            pub version: u32,
             $(
                 #[serde(skip_serializing_if = "Option::is_none")]
                 pub $field: Option<$ty>,
@@ -57,12 +59,12 @@ macro_rules! persisted_fields {
         }
 
         impl SavedConfig {
-            /// The values of `current` that differ from `defaults`; everything else
-            /// stays `None` and is left out of the file. The served folder is
-            /// always recorded (see [`diff_root`]).
-            pub fn diff(current: &FormValues, defaults: &FormValues) -> Self {
+            /// Capture every form value exactly as entered, without applying
+            /// semantic validation or omitting values that match defaults.
+            pub fn from_form(current: &FormValues) -> Self {
                 SavedConfig {
-                    $( $field: $diff(&current.$field, &defaults.$field), )*
+                    version: CONFIG_VERSION,
+                    $( $field: Some(current.$field.clone()), )*
                 }
             }
 
@@ -86,19 +88,19 @@ macro_rules! persisted_fields {
 }
 
 persisted_fields! {
-    root: String => "root", diff_root;
-    bind: String => "bind", diff_text;
-    port: String => "port", diff_text;
+    root: String => "root";
+    bind: String => "bind";
+    port: String => "port";
     // Both the port field and the "random port" checkbox come from --port, so
     // one explicit option pins both.
-    random_port: bool => "port", diff_flag;
-    show_hidden: bool => "show_hidden", diff_flag;
-    max_depth: String => "max_depth", diff_text;
-    speed_limit: String => "speed_limit", diff_text;
-    webdav: bool => "no_webdav", diff_flag;
-    webdav_user: String => "webdav_user", diff_text;
-    webui_auth: bool => "webui_auth", diff_flag;
-    open_browser: bool => "open", diff_flag;
+    random_port: bool => "port";
+    show_hidden: bool => "show_hidden";
+    max_depth: String => "max_depth";
+    speed_limit: String => "speed_limit";
+    webdav: bool => "no_webdav";
+    webdav_user: String => "webdav_user";
+    webui_auth: bool => "webui_auth";
+    open_browser: bool => "open";
 }
 
 impl FormValues {
@@ -141,28 +143,6 @@ impl FormValues {
     }
 }
 
-fn diff_text(current: &String, default: &String) -> Option<String> {
-    (current != default).then(|| current.clone())
-}
-
-fn diff_flag(current: &bool, default: &bool) -> Option<bool> {
-    (current != default).then_some(*current)
-}
-
-/// The served folder is always recorded, as a complete path — including when it
-/// happens to be the directory the app was started from. Remembering the
-/// configuration means "come back to this folder", and a bare "." (or any
-/// relative path) would resolve against wherever the app is started from next
-/// time. Canonicalized when possible, so symlinks and relative spellings are
-/// pinned down too.
-fn diff_root(current: &String, _default: &String) -> Option<String> {
-    Some(
-        std::fs::canonicalize(current)
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| current.clone()),
-    )
-}
-
 /// The temp file a write goes through: a sibling of the target, unique per
 /// process so two instances started at once can't truncate each other's
 /// half-written file.
@@ -192,8 +172,8 @@ fn home_dir() -> Option<PathBuf> {
 }
 
 /// Read the saved config. Ok(None) when there is no file (or no home
-/// directory); Err when a file exists but can't be read or parsed — callers
-/// ignore the error and keep the file.
+/// directory); Err when a file exists but can't be read or parsed. Callers can
+/// report the error while leaving the file available for deletion or replacement.
 pub fn load() -> Result<Option<SavedConfig>, String> {
     let Some(path) = path() else {
         return Ok(None);
@@ -311,22 +291,23 @@ mod tests {
     }
 
     #[test]
-    fn every_field_is_persisted_when_it_differs_from_the_default() {
+    fn every_field_is_persisted_in_a_full_snapshot() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let defaults = FormValues::defaults();
         let current = fully_changed_form(dir.path().display().to_string());
-        let saved = SavedConfig::diff(&current, &defaults);
+        let saved = SavedConfig::from_form(&current);
 
         let json = serde_json::to_value(&saved).expect("serialize");
         let object = json.as_object().expect("object");
 
+        assert_eq!(saved.version, CONFIG_VERSION);
         for key in PERSISTED_KEYS {
             assert!(object.contains_key(*key), "field {key} is not persisted");
         }
-        // And nothing beyond the declared list.
+        // And nothing beyond the declared list and format version.
         let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
         keys.sort_unstable();
         let mut expected = PERSISTED_KEYS.to_vec();
+        expected.push("version");
         expected.sort_unstable();
         assert_eq!(keys, expected);
     }
@@ -334,16 +315,13 @@ mod tests {
     #[test]
     fn every_field_round_trips_through_the_file() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let defaults = FormValues::defaults();
-        // Root is stored canonically, so start from the canonical spelling.
-        let root = std::fs::canonicalize(dir.path()).unwrap().display().to_string();
-        let current = fully_changed_form(root);
-        let saved = SavedConfig::diff(&current, &defaults);
+        let current = fully_changed_form(dir.path().display().to_string());
+        let saved = SavedConfig::from_form(&current);
 
         let path = dir.path().join(FILE_NAME);
         save_to(&path, &saved).expect("save");
 
-        let mut restored = defaults.clone();
+        let mut restored = FormValues::defaults();
         load_from(&path)
             .expect("load")
             .expect("some")
@@ -353,82 +331,48 @@ mod tests {
     }
 
     #[test]
-    fn an_unchanged_form_records_only_the_root() {
+    fn a_default_form_still_records_every_field() {
         let defaults = FormValues::defaults();
-        let saved = SavedConfig::diff(&defaults, &defaults);
+        let saved = SavedConfig::from_form(&defaults);
 
-        // Nothing but the served folder, which is always written so a
-        // remembered configuration points at a concrete directory.
+        assert_eq!(saved.version, CONFIG_VERSION);
+        assert_eq!(saved.root.as_deref(), Some(defaults.root.as_str()));
+        assert_eq!(saved.bind.as_deref(), Some(defaults.bind.as_str()));
+        assert_eq!(saved.port.as_deref(), Some(defaults.port.as_str()));
+        assert_eq!(saved.random_port, Some(defaults.random_port));
+        assert_eq!(saved.show_hidden, Some(defaults.show_hidden));
         assert_eq!(
-            saved,
-            SavedConfig {
-                root: Some(std::fs::canonicalize(&defaults.root).unwrap().display().to_string()),
-                ..Default::default()
-            }
+            saved.max_depth.as_deref(),
+            Some(defaults.max_depth.as_str())
         );
+        assert_eq!(
+            saved.speed_limit.as_deref(),
+            Some(defaults.speed_limit.as_str())
+        );
+        assert_eq!(saved.webdav, Some(defaults.webdav));
+        assert_eq!(
+            saved.webdav_user.as_deref(),
+            Some(defaults.webdav_user.as_str())
+        );
+        assert_eq!(saved.webui_auth, Some(defaults.webui_auth));
+        assert_eq!(saved.open_browser, Some(defaults.open_browser));
     }
 
     #[test]
-    fn only_changed_fields_are_recorded() {
-        let defaults = FormValues::defaults();
-        let mut current = defaults.clone();
-        current.port = "9000".to_string();
-        current.show_hidden = true;
+    fn raw_values_are_recorded_without_validation_or_path_resolution() {
+        let mut current = FormValues::defaults();
+        current.root = ".".to_string();
+        current.port = "not a number".to_string();
+        current.max_depth = "invalid".to_string();
 
-        let saved = SavedConfig::diff(&current, &defaults);
-        assert_eq!(saved.port.as_deref(), Some("9000"));
-        assert_eq!(saved.show_hidden, Some(true));
-        assert_eq!(saved.bind, None);
-        assert_eq!(saved.webdav, None);
+        let saved = SavedConfig::from_form(&current);
+        assert_eq!(saved.root.as_deref(), Some("."));
+        assert_eq!(saved.port.as_deref(), Some("not a number"));
+        assert_eq!(saved.max_depth.as_deref(), Some("invalid"));
 
-        let json = serde_json::to_string(&saved).unwrap();
-        assert!(json.contains("port"));
-        assert!(!json.contains("bind"));
-    }
-
-    #[test]
-    fn the_default_root_is_still_recorded_as_a_complete_path() {
-        let defaults = FormValues::defaults();
-        let saved = SavedConfig::diff(&defaults, &defaults);
-
-        let expected = std::fs::canonicalize(&defaults.root).unwrap();
-        assert_eq!(
-            saved.root.as_deref(),
-            Some(expected.display().to_string().as_str())
-        );
-    }
-
-    #[test]
-    fn root_is_recorded_resolved_whatever_the_spelling() {
-        let defaults = FormValues::defaults();
-        let mut current = defaults.clone();
-        current.root = ".".to_string(); // same directory, relative spelling
-
-        let expected = std::fs::canonicalize(".").unwrap();
-        assert_eq!(
-            SavedConfig::diff(&current, &defaults).root.as_deref(),
-            Some(expected.display().to_string().as_str())
-        );
-
-        let dir = tempfile::tempdir().expect("temp dir");
-        current.root = dir.path().display().to_string();
-        let expected = std::fs::canonicalize(dir.path()).unwrap();
-        assert_eq!(
-            SavedConfig::diff(&current, &defaults).root.as_deref(),
-            Some(expected.display().to_string().as_str())
-        );
-    }
-
-    #[test]
-    fn an_unresolvable_root_is_recorded_verbatim() {
-        let defaults = FormValues::defaults();
-        let mut current = defaults.clone();
         current.root = "definitely/not/a/directory".to_string();
-
-        // The GUI refuses to start on such a root anyway; recording it as
-        // typed keeps the file honest instead of dropping the field.
         assert_eq!(
-            SavedConfig::diff(&current, &defaults).root.as_deref(),
+            SavedConfig::from_form(&current).root.as_deref(),
             Some("definitely/not/a/directory")
         );
     }
@@ -466,9 +410,25 @@ mod tests {
     }
 
     #[test]
+    fn an_unversioned_sparse_file_remains_compatible() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(FILE_NAME);
+        std::fs::write(&path, r#"{"port":"9000"}"#).unwrap();
+
+        let saved = load_from(&path).expect("load").expect("some");
+        assert_eq!(saved.version, 0);
+        let mut form = FormValues::defaults();
+        let default_bind = form.bind.clone();
+        saved.apply(&mut form, &no_explicit_args());
+        assert_eq!(form.port, "9000");
+        assert_eq!(form.bind, default_bind);
+    }
+
+    #[test]
     fn explicit_options_beat_the_saved_values() {
         let defaults = FormValues::defaults();
         let saved = SavedConfig {
+            version: CONFIG_VERSION,
             port: Some("9000".to_string()),
             random_port: Some(true),
             bind: Some("10.0.0.1".to_string()),
@@ -521,7 +481,7 @@ mod tests {
     }
 
     #[test]
-    fn diff_then_apply_round_trips() {
+    fn snapshot_then_apply_round_trips() {
         let dir = tempfile::tempdir().expect("temp dir");
         let defaults = FormValues::defaults();
         let mut current = defaults.clone();
@@ -534,14 +494,9 @@ mod tests {
         current.webui_auth = true;
         current.open_browser = true;
 
-        let mut restored = defaults.clone();
-        SavedConfig::diff(&current, &defaults).apply(&mut restored, &no_explicit_args());
+        let mut restored = defaults;
+        SavedConfig::from_form(&current).apply(&mut restored, &no_explicit_args());
 
-        // Root round-trips through its canonical form, which is what gets
-        // written; compare against that rather than the raw input spelling.
-        let expected_root = std::fs::canonicalize(dir.path()).unwrap().display().to_string();
-        assert_eq!(restored.root, expected_root);
-        restored.root = current.root.clone();
         assert_eq!(restored, current);
     }
 
@@ -585,7 +540,10 @@ mod tests {
         )
         .expect("save");
 
-        assert_eq!(load_from(&path).unwrap().unwrap().port.as_deref(), Some("1"));
+        assert_eq!(
+            load_from(&path).unwrap().unwrap().port.as_deref(),
+            Some("1")
+        );
         // The rename consumed the temp file: only the config remains.
         assert_eq!(entries(dir.path()), vec![FILE_NAME.to_string()]);
     }

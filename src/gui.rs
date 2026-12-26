@@ -9,6 +9,7 @@
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 
@@ -22,6 +23,7 @@ use crate::userconfig::{self, FormValues, SavedConfig};
 
 const MAX_LOG_LINES: usize = 1000;
 const LOG_CHANNEL_CAP: usize = 4096;
+const CONFIG_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
 
 /// Launch the GUI. Builds a multi-threaded Tokio runtime for server tasks and
 /// runs the egui event loop on the calling (main) thread.
@@ -290,10 +292,14 @@ struct EchoApp {
     /// [`FormValues`].
     webdav_pass: String,
 
-    /// "Remember configuration" checkbox. Checked = the settings are written to
-    /// the config file (as soon as they are valid, and again after every
-    /// successful Start); unchecking deletes the file.
+    /// "Remember configuration" checkbox. Checking writes the current raw form
+    /// immediately; later edits are saved automatically. Unchecking deletes the
+    /// file. A failed save leaves the user's preference checked and visible.
     remember: bool,
+    /// Deadline for the most recent edit's debounced save.
+    pending_save: Option<Instant>,
+    /// Persistence errors are kept separate from server startup status.
+    config_notice: Option<ConfigNotice>,
 
     // --- running state ---
     handle: Option<ServerHandle>,
@@ -313,6 +319,32 @@ enum Status {
     Error(String),
 }
 
+enum ConfigNotice {
+    Load(String),
+    Save(String),
+    Delete(String),
+}
+
+impl ConfigNotice {
+    fn text(&self, lang: Lang) -> String {
+        let (prefix, error) = match self {
+            ConfigNotice::Load(error) => (
+                tr(lang, "Failed to load configuration", "读取配置失败"),
+                error,
+            ),
+            ConfigNotice::Save(error) => (
+                tr(lang, "Failed to save configuration", "保存配置失败"),
+                error,
+            ),
+            ConfigNotice::Delete(error) => (
+                tr(lang, "Failed to delete configuration", "删除配置失败"),
+                error,
+            ),
+        };
+        format!("{prefix}: {error}")
+    }
+}
+
 impl EchoApp {
     /// Build the form from CLI args only. Loading the saved configuration is a
     /// separate step ([`EchoApp::restore_saved_config`]) so this stays pure and
@@ -326,6 +358,8 @@ impl EchoApp {
             form,
             webdav_pass: args.webdav_pass.clone().unwrap_or_default(),
             remember: false,
+            pending_save: None,
+            config_notice: None,
             handle: None,
             local_addr: None,
             log_rx: None,
@@ -336,11 +370,10 @@ impl EchoApp {
         }
     }
 
-    /// Pre-fill the form from the saved configuration file when it exists and
-    /// its values still validate. Anything else — no file, an unreadable or
-    /// unparsable one, or values that no longer validate — leaves the form as
-    /// it was. The file is never modified or deleted here, so a hand-edited one
-    /// stays the user's to fix (or to delete by unchecking the box).
+    /// Pre-fill the raw form values from the saved configuration file. Semantic
+    /// validation is deliberately left to Start so the last input round-trips
+    /// unchanged, even when it is incomplete or invalid. Explicit CLI options
+    /// still take precedence for the current launch.
     fn restore_saved_config(&mut self, explicit: &ExplicitArgs) {
         let loaded = userconfig::load();
         self.restore_from(loaded, explicit);
@@ -356,29 +389,19 @@ impl EchoApp {
         match loaded {
             Ok(Some(saved)) => self.apply_saved(saved, explicit),
             Ok(None) => {}
-            Err(_) => {
-                // The file exists but is unusable: show it as checked so that
-                // unchecking deletes it.
+            Err(e) => {
+                // Keep the box checked so unchecking can delete the bad file.
                 self.remember = true;
+                self.config_notice = Some(ConfigNotice::Load(e));
             }
         }
     }
 
-    /// Overlay a loaded configuration onto the form, keeping it only when the
-    /// resulting values still validate. Options typed on the command line are
-    /// left as they are. Either way the checkbox ends up checked, because the
-    /// file exists.
+    /// Overlay a loaded configuration without validating it. Initialization is
+    /// not an edit and therefore never schedules a write.
     fn apply_saved(&mut self, saved: SavedConfig, explicit: &ExplicitArgs) {
-        let lang = self.lang;
         self.remember = true;
-
-        let mut candidate = self.form.clone();
-        saved.apply(&mut candidate, explicit);
-        if build_config_from(&candidate, &self.webdav_pass, lang).is_err() {
-            return;
-        }
-
-        self.form = candidate;
+        saved.apply(&mut self.form, explicit);
     }
 
     fn is_running(&self) -> bool {
@@ -390,56 +413,66 @@ impl EchoApp {
         build_config_from(&self.form, &self.webdav_pass, self.lang)
     }
 
-    /// React to the "Remember configuration" checkbox being toggled.
-    ///
-    /// Checking it writes the current settings right away when they validate;
-    /// when they don't (a port that isn't a number yet, a root that no longer
-    /// exists), the write is deferred to the next successful Start so the file
-    /// never holds values that would be rejected on load. Unchecking deletes
-    /// the file right away.
+    /// Checking saves the current input immediately, including invalid values.
+    /// Unchecking cancels any pending edit and deletes the file right away.
     fn on_remember_changed(&mut self) {
         if self.remember {
-            self.save_now();
+            self.save_config();
         } else {
+            self.pending_save = None;
             let removed = userconfig::remove();
             self.after_uncheck(removed);
         }
     }
 
-    /// Whether the form could be written as-is: the file must never hold
-    /// values that would fail validation on the next launch.
-    fn form_is_valid(&self) -> bool {
-        self.build_config().is_ok()
+    /// Schedule a debounced write after an actual user edit while remembering.
+    fn on_form_edited(&mut self, previous: &FormValues) {
+        if self.remember && &self.form != previous {
+            self.pending_save = Some(Instant::now() + CONFIG_SAVE_DEBOUNCE);
+        }
     }
 
-    /// Write the settings now; when they don't validate the write is deferred
-    /// to the next successful Start.
-    fn save_now(&mut self) {
-        if self.form_is_valid() {
+    fn flush_due_save(&mut self) {
+        if self
+            .pending_save
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
             self.save_config();
         }
     }
 
-    /// The state-machine half of [`EchoApp::on_remember_changed`].
-    fn after_uncheck(&mut self, removed: Result<(), String>) {
-        // The file is still there. Put the box back so it keeps matching
-        // reality — otherwise the next launch would silently restore a config
-        // the user believes they removed.
-        if removed.is_err() {
-            self.remember = true;
+    /// Complete an edit's pending write before Start or window close.
+    fn flush_pending_save(&mut self) {
+        if self.pending_save.is_some() {
+            self.save_config();
         }
     }
 
-    /// Write the non-default form values to the configuration file. Reached
-    /// only with a form that validates (from a successful Start, or from
-    /// ticking the box), so the file can never hold values that would be
-    /// rejected on load.
+    fn after_save(&mut self, written: Result<(), String>) {
+        self.pending_save = None;
+        self.config_notice = written.err().map(ConfigNotice::Save);
+    }
+
+    fn after_uncheck(&mut self, removed: Result<(), String>) {
+        self.config_notice = match removed {
+            Ok(()) => None,
+            Err(e) => {
+                // The file is still there, so keep the checkbox matching reality.
+                self.remember = true;
+                Some(ConfigNotice::Delete(e))
+            }
+        };
+    }
+
+    /// Write a complete snapshot of the raw form values, without validating them.
     fn save_config(&mut self) {
-        let saved = SavedConfig::diff(&self.form, &FormValues::defaults());
-        let _ = userconfig::save(&saved);
+        let saved = SavedConfig::from_form(&self.form);
+        let written = userconfig::save(&saved);
+        self.after_save(written);
     }
 
     fn start(&mut self) {
+        self.flush_pending_save();
         let config = match self.build_config() {
             Ok(c) => c,
             Err(e) => {
@@ -460,10 +493,6 @@ impl EchoApp {
                 self.log_rx = Some(rx);
                 self.logs.clear();
                 self.status = Status::Running;
-                // Persist only a configuration that actually came up.
-                if self.remember {
-                    self.save_config();
-                }
                 if self.form.open_browser {
                     // Build the URL from the *actual* bound port: with a
                     // random port the OS assigns one only once the listener
@@ -540,9 +569,12 @@ impl EchoApp {
 
 /// Validate form values into a [`ServerConfig`], or return a localized error message.
 ///
-/// Free-standing (rather than a method) so a saved configuration can be
-/// validated before it is applied to the form.
-fn build_config_from(form: &FormValues, webdav_pass: &str, lang: Lang) -> Result<ServerConfig, String> {
+/// Free-standing so startup validation can be tested without constructing an app.
+fn build_config_from(
+    form: &FormValues,
+    webdav_pass: &str,
+    lang: Lang,
+) -> Result<ServerConfig, String> {
     let root_path = std::fs::canonicalize(&form.root).map_err(|_| {
         format!(
             "{}: {}",
@@ -577,25 +609,38 @@ fn build_config_from(form: &FormValues, webdav_pass: &str, lang: Lang) -> Result
     let max_depth: i32 = if form.max_depth.trim().is_empty() {
         -1
     } else {
-        form.max_depth
-            .trim()
-            .parse()
-            .map_err(|_| format!("{}: {}", tr(lang, "Invalid max depth", "最大深度无效"), form.max_depth))?
+        form.max_depth.trim().parse().map_err(|_| {
+            format!(
+                "{}: {}",
+                tr(lang, "Invalid max depth", "最大深度无效"),
+                form.max_depth
+            )
+        })?
     };
 
     let speed_limit = if form.speed_limit.trim().is_empty() {
         None
     } else {
-        Some(throttle::parse_speed(form.speed_limit.trim()).ok_or_else(|| {
-            format!(
-                "{}: {} ({})",
-                tr(lang, "Invalid speed limit", "限速无效"),
-                form.speed_limit,
-                tr(lang, "examples: 500k, 1m, 10m", "示例：500k、1m、10m")
-            )
-        })?)
+        Some(
+            throttle::parse_speed(form.speed_limit.trim()).ok_or_else(|| {
+                format!(
+                    "{}: {} ({})",
+                    tr(lang, "Invalid speed limit", "限速无效"),
+                    form.speed_limit,
+                    tr(lang, "examples: 500k, 1m, 10m", "示例：500k、1m、10m")
+                )
+            })?,
+        )
     };
 
+    if !form.webdav_user.is_empty() && form.webdav_user.trim().is_empty() {
+        return Err(tr(
+            lang,
+            "WebDAV username must not be empty",
+            "WebDAV 用户名不能为空",
+        )
+        .to_string());
+    }
     let webdav_user = if form.webdav_user.trim().is_empty() {
         None
     } else {
@@ -612,6 +657,14 @@ fn build_config_from(form: &FormValues, webdav_pass: &str, lang: Lang) -> Result
             "{}: --webui-auth requires --webdav-user",
             tr(lang, "Configuration error", "配置错误")
         ));
+    }
+    if webdav_user.is_some() && (form.webdav || form.webui_auth) && webdav_pass.is_none() {
+        return Err(tr(
+            lang,
+            "WebDAV password is required when authentication is enabled",
+            "启用认证时必须填写 WebDAV 密码",
+        )
+        .to_string());
     }
 
     Ok(ServerConfig {
@@ -635,6 +688,7 @@ fn build_config_from(form: &FormValues, webdav_pass: &str, lang: Lang) -> Result
 
 impl eframe::App for EchoApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.flush_due_save();
         self.drain_logs();
 
         let lang = self.lang;
@@ -678,15 +732,14 @@ impl eframe::App for EchoApp {
                         let response = ui
                             .checkbox(
                                 &mut self.remember,
-                                egui::RichText::new(tr(lang, "Remember configuration", "记住我的选择"))
+                                egui::RichText::new(tr(lang, "Remember configuration", "记住配置"))
                                     .size(12.0),
                             )
                             .on_hover_text(tr(
                                 lang,
-                                "Save these settings to ~/.echofs.json now, and again after every \
-                                 start; uncheck to delete the file. The WebDAV password is never saved.",
-                                "立即把这些设置保存到 ~/.echofs.json，并在每次启动后更新；\
-                                 取消勾选即删除该文件。WebDAV 密码不会被保存。",
+                                "Your settings will always be remembered when checked. Your WebDAV \
+                                 password is never saved.",
+                                "勾选后会始终记住你的配置。WebDAV 密码不会被保存。",
                             ));
                         if response.changed() {
                             self.on_remember_changed();
@@ -733,6 +786,7 @@ impl eframe::App for EchoApp {
             ui.separator();
 
             let running = self.is_running();
+            let form_before = self.form.clone();
 
             // --- Configuration form (disabled while running) ---
             ui.add_enabled_ui(!running, |ui| {
@@ -844,6 +898,10 @@ impl eframe::App for EchoApp {
                         ui.end_row();
                     });
             });
+            self.on_form_edited(&form_before);
+            if let Some(deadline) = self.pending_save {
+                ctx.request_repaint_after(deadline.saturating_duration_since(Instant::now()));
+            }
 
             ui.add_space(8.0);
 
@@ -861,6 +919,14 @@ impl eframe::App for EchoApp {
             if let Status::Error(msg) = &self.status {
                 ui.add_space(4.0);
                 ui.colored_label(egui::Color32::from_rgb(231, 76, 60), msg);
+            }
+
+            if let Some(notice) = &self.config_notice {
+                ui.add_space(4.0);
+                ui.colored_label(
+                    egui::Color32::from_rgb(211, 84, 0),
+                    notice.text(lang),
+                );
             }
 
             // --- Addresses ---
@@ -952,6 +1018,7 @@ impl eframe::App for EchoApp {
     /// abort as the Stop button so closing the window never hangs, even with a
     /// throttled transfer still in flight.
     fn on_exit(&mut self) {
+        self.flush_pending_save();
         self.stop();
     }
 }
@@ -1051,6 +1118,8 @@ mod tests {
     fn a_fresh_form_does_not_remember_anything() {
         let app = form_with("8080", false);
         assert!(!app.remember);
+        assert!(app.pending_save.is_none());
+        assert!(app.config_notice.is_none());
     }
 
     /// The options clap reports as typed for the given command line.
@@ -1100,7 +1169,24 @@ mod tests {
     }
 
     #[test]
-    fn applying_an_invalid_saved_config_leaves_the_form_untouched() {
+    fn explicit_webui_auth_can_use_the_saved_username() {
+        let mut app = form_with("8080", false);
+        app.form.webui_auth = true;
+        app.webdav_pass = "secret".to_string();
+        app.apply_saved(
+            SavedConfig {
+                webdav_user: Some("alice".to_string()),
+                ..Default::default()
+            },
+            &explicit(&["--webui-auth"]),
+        );
+
+        assert_eq!(app.form.webdav_user, "alice");
+        assert!(app.build_config().is_ok());
+    }
+
+    #[test]
+    fn applying_an_invalid_saved_config_restores_the_last_input() {
         let mut app = form_with("8080", false);
         app.apply_saved(
             SavedConfig {
@@ -1110,15 +1196,14 @@ mod tests {
             &explicit(&[]),
         );
 
-        assert_eq!(app.form.port, "8080");
-        // The file still exists, so unchecking must still be able to delete it.
+        assert_eq!(app.form.port, "not a number");
+        assert!(app.build_config().is_err());
         assert!(app.remember);
     }
 
     #[test]
-    fn applying_a_saved_config_with_a_missing_root_is_ignored() {
+    fn applying_a_saved_config_restores_a_missing_root_verbatim() {
         let mut app = form_with("8080", false);
-        let before = app.form.root.clone();
         app.apply_saved(
             SavedConfig {
                 root: Some("definitely/not/a/directory".to_string()),
@@ -1127,11 +1212,12 @@ mod tests {
             &explicit(&[]),
         );
 
-        assert_eq!(app.form.root, before);
+        assert_eq!(app.form.root, "definitely/not/a/directory");
+        assert!(app.build_config().is_err());
     }
 
     #[test]
-    fn webui_auth_without_a_user_in_a_saved_config_is_ignored() {
+    fn saved_webui_auth_without_a_user_is_restored_but_cannot_start() {
         let mut app = form_with("8080", false);
         app.apply_saved(
             SavedConfig {
@@ -1141,7 +1227,8 @@ mod tests {
             &explicit(&[]),
         );
 
-        assert!(!app.form.webui_auth);
+        assert!(app.form.webui_auth);
+        assert!(app.build_config().is_err());
     }
 
     // ─── restore ───
@@ -1178,36 +1265,113 @@ mod tests {
         // The file exists, so unchecking must still be able to delete it.
         assert!(app.remember);
         assert_eq!(app.form.port, "8080");
-    }
-
-    // ─── checkbox state machine ───
-
-    #[test]
-    fn ticking_the_box_writes_when_the_settings_are_valid() {
-        let app = form_with("8080", false);
-        // The write path is taken; the file itself is covered by the
-        // userconfig tests, so only the decision is asserted here.
-        assert!(app.form_is_valid());
+        assert!(matches!(
+            app.config_notice,
+            Some(ConfigNotice::Load(_))
+        ));
     }
 
     #[test]
-    fn ticking_the_box_defers_the_write_when_the_settings_are_invalid() {
-        let mut app = form_with("not a number", false);
+    fn restoring_a_file_does_not_schedule_an_autosave() {
+        let mut app = form_with("8080", false);
+        app.restore_from(
+            Ok(Some(SavedConfig {
+                port: Some("9000".to_string()),
+                ..Default::default()
+            })),
+            &explicit(&[]),
+        );
+
+        assert!(app.pending_save.is_none());
+    }
+
+    // ─── checkbox and autosave state machine ───
+
+    #[test]
+    fn editing_while_remembering_schedules_a_save_even_when_invalid() {
+        let mut app = form_with("8080", false);
         app.remember = true;
-        app.on_remember_changed();
+        let previous = app.form.clone();
+        app.form.port = "not a number".to_string();
+        app.on_form_edited(&previous);
 
-        // Nothing is written that would be rejected on the next launch.
-        assert!(!app.form_is_valid());
-        assert!(app.remember);
+        assert!(app.pending_save.is_some());
+        assert!(app.build_config().is_err());
     }
 
     #[test]
-    fn a_failed_delete_rolls_the_checkbox_back() {
+    fn editing_without_remembering_does_not_schedule_a_save() {
+        let mut app = form_with("8080", false);
+        let previous = app.form.clone();
+        app.form.port = "9000".to_string();
+        app.on_form_edited(&previous);
+
+        assert!(app.pending_save.is_none());
+    }
+
+    #[test]
+    fn an_unchanged_form_does_not_schedule_a_save() {
+        let mut app = form_with("8080", false);
+        app.remember = true;
+        let previous = app.form.clone();
+        app.on_form_edited(&previous);
+
+        assert!(app.pending_save.is_none());
+    }
+
+    #[test]
+    fn a_successful_save_clears_the_pending_edit_and_old_error() {
+        let mut app = form_with("8080", false);
+        app.pending_save = Some(Instant::now());
+        app.config_notice = Some(ConfigNotice::Load("old".to_string()));
+        app.after_save(Ok(()));
+
+        assert!(app.pending_save.is_none());
+        assert!(app.config_notice.is_none());
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_preference_and_reports_the_error() {
+        let mut app = form_with("8080", false);
+        app.remember = true;
+        app.pending_save = Some(Instant::now());
+        app.after_save(Err("read-only home".to_string()));
+
+        assert!(app.remember);
+        assert!(app.pending_save.is_none());
+        assert!(matches!(
+            app.config_notice,
+            Some(ConfigNotice::Save(_))
+        ));
+    }
+
+    #[test]
+    fn a_failed_delete_rolls_the_checkbox_back_and_reports_the_error() {
         let mut app = form_with("8080", false);
         app.remember = false;
         app.after_uncheck(Err("permission denied".to_string()));
 
-        // The file is still on disk, so the box must keep saying so.
         assert!(app.remember);
+        assert!(matches!(
+            app.config_notice,
+            Some(ConfigNotice::Delete(_))
+        ));
+    }
+
+    #[test]
+    fn enabled_authentication_requires_a_password() {
+        let mut app = form_with("8080", false);
+        app.form.webdav_user = "alice".to_string();
+        assert!(app.build_config().is_err());
+
+        app.webdav_pass = "secret".to_string();
+        assert!(app.build_config().is_ok());
+    }
+
+    #[test]
+    fn a_whitespace_only_username_is_rejected_at_start() {
+        let mut app = form_with("8080", false);
+        app.form.webdav_user = "   ".to_string();
+        assert!(app.build_config().is_err());
     }
 }

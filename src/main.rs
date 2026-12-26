@@ -24,11 +24,6 @@ fn main() {
     #[cfg(not(feature = "gui"))]
     let args = Args::parse();
 
-    if let Err(msg) = args.validate() {
-        eprintln!("Error: {}", msg);
-        std::process::exit(2);
-    }
-
     // In a GUI-enabled build, launch the desktop control panel when explicitly
     // requested with --gui, or when echofs is started with no arguments at all
     // (e.g. double-clicked). Any CLI arguments → headless server, as before.
@@ -39,6 +34,14 @@ fn main() {
             echofs::gui::launch(args, explicit);
             return;
         }
+    }
+
+    // The headless CLI validates its arguments here. The GUI instead validates
+    // the merged form at Start, after saved values and explicit CLI overrides
+    // have been combined.
+    if let Err(msg) = args.validate() {
+        eprintln!("Error: {}", msg);
+        std::process::exit(2);
     }
 
     run_headless(args);
